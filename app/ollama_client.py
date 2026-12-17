@@ -61,7 +61,7 @@ class OllamaClient:
         You must classify the damage into exactly one of these categories:
 
         - BUMPER
-        - TIER
+        - TIRE
         - MIRROR
         - WINDSHIELD
         Examples:

@@ -1,3 +1,6 @@
+import sqlite3
+from pathlib import Path
+from langgraph.checkpoint.sqlite import SqliteSaver
 from typing import TypedDict
 from app.schemas import DamageReport
 from app.ollama_client import OllamaClient
@@ -10,6 +13,8 @@ class DamageState(TypedDict):
     #Original incoming message
     message_id: str
     message: str
+    vehicle_number :str|None
+    verification_status:str | None
     # Strubcture damagre Report from Qwen
     damage_report : DamageReport | None
     #Final Priority
@@ -24,6 +29,10 @@ class DamageState(TypedDict):
     escalation_target: str|None
     notification_status:str |None
     notification_error:str|None
+    retry_count: int
+    conversation_status: str|None
+    correction_message: str |None
+    
 
 
 #2.Create one Ollama client
@@ -184,10 +193,82 @@ def assign_escalation_target(state: DamageState)->dict:
         target = None
 
     return{"escalation_target": target}
+
+def verify_vehicle(state: DamageState):
+    status = state.get("verification_status")
+    retry_count = state.get("retry_count",0)
+
+    if status == "VALID":
+        return{
+            "vehicle_number": state.get("vehicle_number"),
+            "verification_status": "VALID",
+             "conversation_status" : "PROCESSING"
+
+        }
+
+    if status == "INVALID":
+        if retry_count >=3:
+            return{
+                "verification_status": "INVALID",
+                "conversation_status": "MAX_ATTEMTS_REACHED",
+                "correction_message":("Maximum correction attempts reached."
+                                      "Please contact support.")
+            }
+        return{
+            "error": "Vehicle number is invalid",
+            "is_valid":False,
+            "validation_errors" : ["Vehicle number not found"]
+           
+        }
+
+    return {
+        "error": "Vehicle verification service unavailable.",
+        "is_valid": False,
+        "validation_errors": ["Vehicle lookup error."]
+    }
+
+def route_after_vehicle_verification(state: DamageState):
+    status = state.get("verification_status")
+    retry_count = state.get("retry_count",0)
+
+    if status == "VALID":
+        return "valid"
+
+    if status == "LOOKUP_ERROR":
+        return "lookup_error"
+
+    if status == "INVALID":
+        if retry_count <3:
+            return "request_correction"
+        return "max_attempts"
+
+    return "stop"
+    #if state.get("verification_status") == "VALID":
+    #    return "valid"
+    #return "stop"
+
+
+def request_vehicle_correction(state: DamageState):
+    retry_count = state.get("retry_count",0)+1
+
+    return {
+        "retry_count": retry_count,
+        "conversation_status": "WAITING_FOR_CORRECTION",
+        "correction_message": {
+            f"The vehicle nuber not found."
+            f"Please send the correct vehicle number."
+            f"Correction attemp{retry_count} of 3."
+        }
+    }
+
+
+
 # 4 . Create the graph builder
 builder = StateGraph(DamageState)
 
 # 5. Register our node
+builder.add_node("verify_vehicle",verify_vehicle)
+builder.add_node("request_vehicle_correction",request_vehicle_correction)
 builder.add_node("analyze_message",analyze_message)
 builder.add_node("validate_report",validate_report)
 builder.add_node("decide_escalation",decide_escalation)
@@ -195,9 +276,22 @@ builder.add_node("assign_department",assign_department)
 builder.add_node("assign_escalation_target",assign_escalation_target)
 builder.add_node("send_notification",send_notification)
 # 6.Define the execution flow
-builder.add_edge(START,"analyze_message")
-builder.add_edge("analyze_message","validate_report")
+#builder.add_edge(START,"analyze_message")
+#builder.add_edge("analyze_message","validate_report")
+builder.add_edge(START,"verify_vehicle")
+builder.add_conditional_edges(
+    "verify_vehicle",
+    route_after_vehicle_verification,
+    {"valid": "analyze_message",
+     "request_correction": "request_vehicle_correction",
+     "lookup_error": END,
+     "max_attempts": END,     
+     "stop": END
+     }
 
+)
+builder.add_edge("request_vehicle_correction",END)
+builder.add_edge("analyze_message","validate_report")
 #Condition routing
 builder.add_conditional_edges(
     "validate_report",
@@ -207,8 +301,6 @@ builder.add_conditional_edges(
         "valid":"decide_escalation",
         "invalid": END
     }
-
-
 )
 #builder.add_edge("validate_report","decide_escalation")
 builder.add_edge("decide_escalation","assign_department")
@@ -217,8 +309,22 @@ builder.add_edge("assign_department","assign_escalation_target")
 builder.add_edge("assign_escalation_target","send_notification")
 builder.add_edge("send_notification",END)
 
-#7. Compile the graph
+#7. Configure Sqlite checkpointer
+CHECKPOINT_DB = (
+    Path(__file__).resolve().parent.parent /"checkpoints.sqlite"
+)
 
-damage_graph = builder.compile()
+connection = sqlite3.connect(
+    str(CHECKPOINT_DB),
+    check_same_thread=False,
+    timeout=30
+
+)
+connection.execute("PRAGMA busy_timeout = 30000")
+checkpointer = SqliteSaver(connection)
+checkpointer.setup()
+#8. Compile the graph with checkpoint
+
+damage_graph = builder.compile(checkpointer=checkpointer)
 
 
